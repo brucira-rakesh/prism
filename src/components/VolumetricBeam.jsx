@@ -72,7 +72,15 @@ function toVector3(value) {
 const Y_AXIS = new THREE.Vector3(0, 1, 0)
 
 const VolumetricBeam = forwardRef(function VolumetricBeam(
-  { start, direction, length, color, radius = 0.08 },
+  {
+    start,
+    direction,
+    length,
+    color,
+    radius = 0.08,
+    opacity = 0.45,
+    coreOpacity = 0.5,
+  },
   ref,
 ) {
   const softMatRefs = useRef([])
@@ -145,7 +153,7 @@ const VolumetricBeam = forwardRef(function VolumetricBeam(
                 softMatRefs.current[index] = mat
               }}
               uColor={color}
-              uOpacity={0.85}
+              uOpacity={opacity}
               transparent
               depthWrite={false}
               blending={THREE.NormalBlending}
@@ -167,7 +175,7 @@ const VolumetricBeam = forwardRef(function VolumetricBeam(
           <meshBasicMaterial
             color={color}
             transparent
-            opacity={0.9}
+            opacity={coreOpacity}
             depthWrite={false}
             blending={THREE.NormalBlending}
             side={THREE.DoubleSide}

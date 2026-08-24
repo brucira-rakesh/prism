@@ -1,32 +1,32 @@
-import { forwardRef, useMemo, useRef } from 'react'
-import { useFrame } from '@react-three/fiber'
+import { forwardRef, useMemo } from 'react'
 import * as THREE from 'three'
 
+/** Extrusion along Z — close to side length so both end caps read as the same triangle. */
+const DEPTH = 1.1
+
 /**
- * Cross-section triangle (XY), extruded along Z, then reoriented so:
- * - one flat face points toward -X (light entry)
- * - the opposite vertex points toward +X (light exit)
- * - extrusion axis becomes +Y (prism stands upright)
+ * Triangular prism: true equilateral cross-section in XY (apex up, base down),
+ * extruded along Z. Slanted sides are the beam entry/exit faces; ±Z caps face
+ * the camera when viewing along Z.
+ *
+ * Equilateral vertices (side = 1.4):
+ *   apex (0, 0.808), base (−0.7, −0.404) / (0.7, −0.404)
  */
 function createPrismGeometry() {
   const shape = new THREE.Shape()
-  shape.moveTo(-1, -0.6)
-  shape.lineTo(1, -0.6)
-  shape.lineTo(0, 0.8)
+  shape.moveTo(-0.7, -0.404)
+  shape.lineTo(0.7, -0.404)
+  shape.lineTo(0, 0.808)
   shape.closePath()
 
   const geometry = new THREE.ExtrudeGeometry(shape, {
-    depth: 2,
-    bevelEnabled: false,
+    depth: DEPTH,
+    bevelEnabled: true,
+    bevelThickness: 0.03,
+    bevelSize: 0.03,
+    bevelSegments: 3,
   })
   geometry.center()
-
-  // Stand the prism up: extrusion (Z) → Y
-  geometry.rotateX(-Math.PI / 2)
-
-  // After rotateX, the base face normals point +Z and the tip toward -Z.
-  // Rotate around Y so the flat base faces -X and the tip faces +X.
-  geometry.rotateY(-Math.PI / 2)
 
   return geometry
 }
@@ -37,34 +37,27 @@ const Prism = forwardRef(function Prism(
   { position = [0, 0, 0], rotation = DEFAULT_ROTATION },
   ref,
 ) {
-  const meshRef = useRef(null)
   const geometry = useMemo(() => createPrismGeometry(), [])
-
-  useFrame((_, delta) => {
-    if (meshRef.current) {
-      meshRef.current.rotation.y += delta * 0.05
-    }
-  })
 
   return (
     <mesh
-      ref={(node) => {
-        meshRef.current = node
-        if (typeof ref === 'function') ref(node)
-        else if (ref) ref.current = node
-      }}
+      ref={ref}
       position={position}
       rotation={rotation}
+      scale={1.1}
       geometry={geometry}
     >
       <meshPhysicalMaterial
-        color="white"
+        color="#0c0c10"
         transmission={1}
-        roughness={0.05}
+        transparent
+        opacity={0.9}
+        roughness={0.015}
         ior={1.5}
-        thickness={1}
-        envMapIntensity={1.2}
-        clearcoat={0.3}
+        thickness={0.65}
+        envMapIntensity={1.75}
+        clearcoat={0.55}
+        clearcoatRoughness={0.12}
       />
     </mesh>
   )
