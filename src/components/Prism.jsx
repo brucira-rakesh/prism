@@ -22,9 +22,11 @@ function createPrismGeometry() {
   const geometry = new THREE.ExtrudeGeometry(shape, {
     depth: DEPTH,
     bevelEnabled: true,
-    bevelThickness: 0.03,
-    bevelSize: 0.03,
-    bevelSegments: 3,
+    // Chunkier bevel: the edge facets are what catch the rim lights and give
+    // the prism its bright outline against a black backdrop.
+    bevelThickness: 0.055,
+    bevelSize: 0.055,
+    bevelSegments: 4,
   })
   geometry.center()
 
@@ -47,17 +49,29 @@ const Prism = forwardRef(function Prism(
       scale={1.1}
       geometry={geometry}
     >
+      {/*
+        Smoky glass rather than clear: against a near-black background a fully
+        transmissive prism vanishes. Partial transmission + a dark base colour
+        keeps the body readable, while low roughness and strong clearcoat make
+        the facet edges catch light the way the reference does.
+      */}
       <meshPhysicalMaterial
-        color="#0c0c10"
-        transmission={1}
+        color="#080a10"
+        transmission={0.62}
         transparent
-        opacity={0.9}
-        roughness={0.015}
-        ior={1.5}
-        thickness={0.65}
-        envMapIntensity={1.75}
-        clearcoat={0.55}
-        clearcoatRoughness={0.12}
+        opacity={1}
+        roughness={0.16}
+        metalness={0}
+        ior={1.62}
+        thickness={1.1}
+        envMapIntensity={1.6}
+        clearcoat={0.7}
+        clearcoatRoughness={0.18}
+        reflectivity={0.55}
+        specularIntensity={1}
+        iridescence={0.55}
+        iridescenceIOR={1.9}
+        iridescenceThicknessRange={[120, 780]}
       />
     </mesh>
   )

@@ -1,17 +1,17 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, Suspense } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ContactShadows,
   Environment,
+  Lightformer,
   OrbitControls,
   PerspectiveCamera,
 } from '@react-three/drei'
-import { Bloom, DepthOfField, EffectComposer } from '@react-three/postprocessing'
-import { useThree, useFrame } from '@react-three/fiber'
+import { Bloom, EffectComposer, Vignette } from '@react-three/postprocessing'
 import gsap from 'gsap'
 import * as THREE from 'three'
 import Prism from './Prism'
 import VolumetricBeam from './VolumetricBeam'
-import BeamStreak from './BeamStreak'
+import DispersionRibbon from './DispersionRibbon'
+import ContactFlare from './ContactFlare'
 import {
   ChromaticAberrationPass,
   FilmGrainPass,
@@ -30,13 +30,14 @@ const Z_AXIS = new THREE.Vector3(0, 0, 1)
 const Y_AXIS = new THREE.Vector3(0, 1, 0)
 /** Must match Prism.jsx mesh scale — aim is in world space. */
 const PRISM_SCALE = 1.1
-/** Static yaw so the extruded side face reads in ¾ view (not animated). */
-const PRISM_YAW_DEG = 18
+/**
+ * Static yaw so the extruded side face reads in ¾ view (not animated).
+ * Steep enough that the prism shows real depth rather than a flat triangle —
+ * the entry beam and trace derive from this, so they follow automatically.
+ */
+const PRISM_YAW_DEG = 24
 const PRISM_YAW_RAD = THREE.MathUtils.degToRad(PRISM_YAW_DEG)
 const PRISM_ROTATION = [0, PRISM_YAW_RAD, 0]
-/** Local AABB min.y after geometry.center() (incl. bevel); world bottom = this × scale */
-const PRISM_LOCAL_BOTTOM_Y = -0.638
-const PRISM_BOTTOM_Y = PRISM_LOCAL_BOTTOM_Y * PRISM_SCALE
 
 // Local XY incidence, then yaw with the prism so entry still hits the left slant
 const BEAM_DIRECTION = new THREE.Vector3(1, 0, 0)
@@ -53,165 +54,54 @@ const ENTRY_AIM = new THREE.Vector3(-0.35, -0.04, 0)
   .applyAxisAngle(Y_AXIS, PRISM_YAW_RAD)
 const BEAM_ORIGIN = ENTRY_AIM.clone().addScaledVector(BEAM_DIRECTION, -8)
 
-/** Visual fan exaggeration of inter-band chromatic spread (relative to fan mean). */
-const SPREAD_MULTIPLIER = 4.5
-/** Cap on exaggerated deviation from mean — keep near 25–30° for visible separation. */
-const MAX_SPREAD_DEG = 28
-
-/** Uniform soft additive energy — same for every band (no luminance gains). */
-const BEAM_INTENSITY = 0.28
-const ENTRY_BEAM_OPACITY = 0.45
-const ENTRY_CORE_OPACITY = 0.5
-
-/** Elevation step (°): small per-band tilt around camera.right (on top of GLOBAL_TILT). */
-const ELEVATION_STEP_DEG = 4.5
-/** Single fixed lift of the whole fan around camera.right (only global tilt). */
-const GLOBAL_TILT_DEG = 65
-/** Streak width at 1:1-mapping baseline (not the later 1.5×–2.5× widenings). */
-const STREAK_WIDTH_RATIO = 0.4
-
 /**
- * Kept short so the dispersed beam's far end stays in front of the camera —
- * at GLOBAL_TILT_DEG=65 a longer beam (e.g. 9.5) rotates far enough that its
- * tail crosses behind the camera position and the projection breaks.
+ * Lift (° about world Z) applied to the traced mean exit direction so the
+ * ribbon sweeps up-and-right out of frame like the reference hero, instead of
+ * dropping below the prism the way the raw refraction does.
  */
-const DISPERSED_BEAM_LENGTH = 4.5
+const RIBBON_LIFT_DEG = 71
 
-/** DEBUG: set false to re-enable GSAP beam scale animation */
+/** Ribbon geometry — long and wide enough to run off the top-right of frame. */
+const RIBBON_LENGTH = 15
+const RIBBON_WIDTH = 11
+const RIBBON_START_WIDTH_RATIO = 0.045
+const RIBBON_WIDEN_POWER = 0.78
+const RIBBON_INTENSITY = 0.5
+
+/** Entry beam — thin and understated, per the reference. */
+const ENTRY_BEAM_RADIUS = 0.028
+const ENTRY_BEAM_OPACITY = 0.5
+const ENTRY_CORE_OPACITY = 0.85
+
+/** DEBUG: set true to hold beams at full scale (bypasses the GSAP intro). */
 const DEBUG_BYPASS_GSAP = false
-/** DEV-only axes at exit points (position already verified). */
-const DEBUG_SHOW_EXIT_AXES = false
 
 /**
- * Planar fan only: exaggerate each band's deviation from the mean exit direction.
- * Elevation is applied later around the camera's local right axis.
+ * Collapse the traced per-wavelength exits into the single ribbon the
+ * reference shows: one origin at the mean exit point, one direction from the
+ * mean exit vector lifted about world Z.
+ *
+ * The physics still decides where light leaves the glass and which way it
+ * bends; the spectral spread itself is rendered as the ribbon's colour ramp
+ * rather than as discrete beams.
  */
-function exaggerateBandSpread(bands, multiplier = SPREAD_MULTIPLIER) {
-  if (!bands.length) return bands
+function buildRibbon(bands) {
+  if (!bands?.length) return null
 
-  const maxSpreadRad = THREE.MathUtils.degToRad(MAX_SPREAD_DEG)
+  const start = bands
+    .reduce((acc, band) => acc.add(band.exitPoint), new THREE.Vector3())
+    .multiplyScalar(1 / bands.length)
 
-  const meanDirection = bands
+  const direction = bands
     .reduce((acc, band) => acc.add(band.exitDirection), new THREE.Vector3())
     .normalize()
+    .applyAxisAngle(Z_AXIS, THREE.MathUtils.degToRad(RIBBON_LIFT_DEG))
+    .normalize()
 
-  return bands.map((band, index) => {
-    const exit = band.exitDirection.clone().normalize()
-    const axis = new THREE.Vector3().crossVectors(meanDirection, exit)
-    const axisLen = axis.length()
-
-    let planar = exit
-
-    if (axisLen >= 1e-6) {
-      axis.multiplyScalar(1 / axisLen)
-      const relativeRad = meanDirection.angleTo(exit)
-      const exaggeratedRad = Math.min(relativeRad * multiplier, maxSpreadRad)
-
-      planar = meanDirection
-        .clone()
-        .applyAxisAngle(axis, exaggeratedRad)
-        .normalize()
-    }
-
-    // Camera-right elevation: (index−3) so violet (−) lands higher on screen than red (+)
-    const elevationDeg = (index - 3) * ELEVATION_STEP_DEG
-
-    return {
-      ...band,
-      exitDirection: planar.clone(),
-      exitDirectionPlanar: planar.clone(),
-      elevationDeg,
-    }
-  })
+  return { start, direction }
 }
 
-/**
- * Lift the whole fan around camera.right (tiltedMean), then apply each band's
- * relative planar offset + individual elevation — preserves violet↔red order.
- */
-function applyCameraElevation(bands, camera) {
-  if (!bands?.length || !camera) return bands ?? []
-
-  camera.updateMatrixWorld(true)
-  const rightAxis = new THREE.Vector3(1, 0, 0)
-    .applyQuaternion(camera.quaternion)
-    .normalize()
-
-  const meanDirection = bands
-    .reduce(
-      (acc, band) =>
-        acc.add((band.exitDirectionPlanar ?? band.exitDirection).clone()),
-      new THREE.Vector3(),
-    )
-    .normalize()
-
-  // Axis ⊥ meanDirection, in the plane spanned by mean & camera.right → full GLOBAL_TILT_DEG applies
-  const perpAxis = new THREE.Vector3().crossVectors(meanDirection, rightAxis)
-  if (perpAxis.lengthSq() < 1e-10) {
-    perpAxis.crossVectors(meanDirection, new THREE.Vector3(0, 1, 0))
-  }
-  perpAxis.normalize()
-  const tiltAxis = new THREE.Vector3()
-    .crossVectors(perpAxis, meanDirection)
-    .normalize()
-
-  // Sign so world-Y increases (less negative / toward upward) — +θ moves along tiltAxis×mean
-  const dYdTheta = new THREE.Vector3().crossVectors(tiltAxis, meanDirection).y
-  const tiltSign = Math.abs(dYdTheta) < 1e-8 ? 1 : Math.sign(dYdTheta)
-  const signedTiltDeg = tiltSign * Math.abs(GLOBAL_TILT_DEG)
-
-  const tiltedMean = meanDirection
-    .clone()
-    .applyAxisAngle(tiltAxis, THREE.MathUtils.degToRad(signedTiltDeg))
-    .normalize()
-
-  return bands.map((band) => {
-    const planar = (band.exitDirectionPlanar ?? band.exitDirection)
-      .clone()
-      .normalize()
-
-    // Existing spread offset relative to mean, rebased onto tiltedMean
-    let fromTilted
-    if (meanDirection.dot(planar) > 0.999999) {
-      fromTilted = tiltedMean.clone()
-    } else {
-      const q = new THREE.Quaternion().setFromUnitVectors(meanDirection, planar)
-      fromTilted = tiltedMean.clone().applyQuaternion(q).normalize()
-    }
-
-    const elevationDeg = band.elevationDeg ?? 0
-    const elevated = fromTilted
-      .clone()
-      .applyAxisAngle(rightAxis, THREE.MathUtils.degToRad(elevationDeg))
-      .normalize()
-
-    return { ...band, exitDirection: elevated }
-  })
-}
-
-/**
- * One soft BeamStreak per VIBGYOR band — no grouping/averaging.
- * Each streak uses that band's elevated exitDirection and spectral hex.
- */
-function buildBandStreaks(bands) {
-  if (!bands?.length) return []
-
-  return bands.map((band, index) => ({
-    id: band.name,
-    start: band.exitPoint.clone(),
-    direction: band.exitDirection.clone().normalize(),
-    // Flat spectral color; soft edges come from BeamStreak's feathered shader
-    colorA: band.hex,
-    colorB: band.hex,
-    intensity: BEAM_INTENSITY,
-    yOffset: 0,
-    widthRatio: STREAK_WIDTH_RATIO,
-    noiseSeed: 1.7 + index * 3.1,
-    elevationDeg: band.elevationDeg ?? (index - 3) * ELEVATION_STEP_DEG,
-  }))
-}
-
-/** Large BackSide sphere — near-black center → slightly cooler rim vignette. */
+/** Large BackSide sphere — near-black centre → slightly cooler rim vignette. */
 function GradientBackdrop() {
   const material = useMemo(
     () =>
@@ -219,8 +109,8 @@ function GradientBackdrop() {
         side: THREE.BackSide,
         depthWrite: false,
         uniforms: {
-          uCenter: { value: new THREE.Color('#030303') },
-          uEdge: { value: new THREE.Color('#0a0a12') },
+          uCenter: { value: new THREE.Color('#060608') },
+          uEdge: { value: new THREE.Color('#000000') },
         },
         vertexShader: /* glsl */ `
           varying vec3 vDir;
@@ -236,7 +126,7 @@ function GradientBackdrop() {
 
           void main() {
             float radial = length(vDir.xz);
-            float t = smoothstep(0.15, 0.95, radial * 0.85 + abs(vDir.y) * 0.4);
+            float t = smoothstep(0.05, 0.9, radial * 0.8 + abs(vDir.y) * 0.5);
             gl_FragColor = vec4(mix(uCenter, uEdge, t), 1.0);
           }
         `,
@@ -255,11 +145,12 @@ function GradientBackdrop() {
 export default function Scene() {
   const prismRef = useRef(null)
   const entryBeamRef = useRef(null)
-  const streakRefs = useRef({})
-  const elevQuatKeyRef = useRef('')
-  const { camera } = useThree()
+  const ribbonRef = useRef(null)
+  const entryFlareRef = useRef(null)
+  const exitFlareRef = useRef(null)
+  const introPlayedRef = useRef(false)
   const [trace, setTrace] = useState(null)
-  const [elevatedBands, setElevatedBands] = useState([])
+
   const cameraRefCallback = useMemo(
     () => (cam) => {
       if (cam) cam.lookAt(0, 0, 0)
@@ -270,143 +161,224 @@ export default function Scene() {
   useLayoutEffect(() => {
     const mesh = prismRef.current
     if (!mesh) return
-
-    const result = tracePrismDispersion(mesh, BEAM_ORIGIN, BEAM_DIRECTION)
-    result.bands = exaggerateBandSpread(result.bands, SPREAD_MULTIPLIER)
-    setTrace(result)
-    elevQuatKeyRef.current = ''
+    setTrace(tracePrismDispersion(mesh, BEAM_ORIGIN, BEAM_DIRECTION))
   }, [])
-
-  // Re-apply elevation around camera.right whenever the view orientation changes
-  useFrame(() => {
-    if (!trace?.bands?.length || !camera) return
-    const q = camera.quaternion
-    const key = `${q.x.toFixed(5)}_${q.y.toFixed(5)}_${q.z.toFixed(5)}_${q.w.toFixed(5)}`
-    if (key === elevQuatKeyRef.current) return
-    elevQuatKeyRef.current = key
-    setElevatedBands(applyCameraElevation(trace.bands, camera))
-  })
 
   const entryLength = useMemo(() => {
     if (!trace?.entryPoint) return 0
     return BEAM_ORIGIN.distanceTo(trace.entryPoint)
   }, [trace])
 
-  const streaks = useMemo(
-    () => buildBandStreaks(elevatedBands),
-    [elevatedBands],
-  )
+  const ribbon = useMemo(() => buildRibbon(trace?.bands), [trace])
 
   useEffect(() => {
-    if (!trace?.entryPoint || streaks.length === 0) return
+    if (introPlayedRef.current) return
+    if (!trace?.entryPoint || !ribbon) return
 
     const entry = entryBeamRef.current
-    const dispersed = streaks
-      .map((s) => streakRefs.current[s.id])
-      .filter(Boolean)
+    const ribbonNode = ribbonRef.current
+    const entryFlare = entryFlareRef.current
+    const exitFlare = exitFlareRef.current
 
-    if (DEBUG_BYPASS_GSAP) return
-    if (!entry) return
+    if (DEBUG_BYPASS_GSAP) {
+      introPlayedRef.current = true
+      if (entry) entry.scale.y = 1
+      if (ribbonNode) ribbonNode.scale.y = 1
+      if (entryFlare) entryFlare.scale.setScalar(1)
+      if (exitFlare) exitFlare.scale.setScalar(1)
+      return
+    }
 
-    // Play once: grow entry → fan dispersed streaks → hold at final state
+    if (!entry || !ribbonNode || !entryFlare || !exitFlare) return
+    introPlayedRef.current = true
+
+    // Play once: beam arrives → strikes the glass → ribbon unfurls → hold.
+    // Each flare lands with the light that causes it, never before.
     const tl = gsap.timeline()
 
     tl.set(entry.scale, { y: 0 })
-    tl.to(entry.scale, { y: 1, duration: 1.1, ease: 'power2.out' })
+    tl.set(ribbonNode.scale, { y: 0 }, 0)
+    tl.set(entryFlare.scale, { x: 0, y: 0, z: 0 }, 0)
+    tl.set(exitFlare.scale, { x: 0, y: 0, z: 0 }, 0)
 
-    if (dispersed.length > 0) {
-      tl.set(
-        dispersed.map((mesh) => mesh.scale),
-        { y: 0 },
-        0,
-      )
-      tl.to(
-        dispersed.map((mesh) => mesh.scale),
-        { y: 1, duration: 1.0, ease: 'power2.out', stagger: 0.06 },
-        '-=0.15',
-      )
-    }
+    tl.to(entry.scale, { y: 1, duration: 1.0, ease: 'power2.out' })
+    tl.to(
+      entryFlare.scale,
+      { x: 1, y: 1, z: 1, duration: 0.45, ease: 'back.out(2)' },
+      '-=0.12',
+    )
+    tl.to(
+      ribbonNode.scale,
+      { y: 1, duration: 1.6, ease: 'power3.out' },
+      '-=0.25',
+    )
+    tl.to(
+      exitFlare.scale,
+      { x: 1, y: 1, z: 1, duration: 0.7, ease: 'power2.out' },
+      '<0.05',
+    )
 
     return () => {
       tl.kill()
     }
-  }, [trace, streaks])
+  }, [trace, ribbon])
 
   return (
     <>
-      <color attach="background" args={['#030303']} />
+      <color attach="background" args={['#000000']} />
       <GradientBackdrop />
-      {/* ¾ view — X/Z offset reveals extruded depth; prism yaw matches */}
+      {/* ¾ view — prism sits left of centre so the ribbon owns the right side */}
       <PerspectiveCamera
         makeDefault
-        position={[3, 1.5, 5]}
-        fov={58}
+        position={[2.6, 1.1, 6.2]}
+        fov={46}
         ref={cameraRefCallback}
       />
 
-      {/* Temporary scene lights to test Environment-only lighting */}
-      <ambientLight intensity={0.6} />
-      <directionalLight position={[5, 5, 5]} intensity={1.2} />
+      {/*
+        Rim-lit from behind/above so the prism's facet edges read as bright
+        lines against the black backdrop — the body stays dark, the edges glow.
+      */}
+      <ambientLight intensity={0.1} />
+      <directionalLight position={[-4, 3, -5]} intensity={0.9} color="#cfe2ff" />
+      <directionalLight position={[5, 2, -4]} intensity={0.6} color="#ffd9c2" />
 
-      <Suspense fallback={null}>
-        <Environment preset="studio" />
-      </Suspense>
-      <OrbitControls
-        target={[0, 0, 0]}
-        enableZoom={false}
-        enablePan={false}
-      />
+      {/*
+        Procedural env rig instead of a preset HDRI: the preset fetches from a
+        CDN and silently yields no env map here, which renders a transmissive
+        prism pure black. These lightformers are what the glass actually
+        reflects, so they double as the prism's edge highlights.
+      */}
+      <Environment resolution={256}>
+        <color attach="background" args={['#000000']} />
+        {/*
+          Key rim from behind-left. Its angle is load-bearing: swing it further
+          left and the flat entry face mirrors it straight down the lens and
+          blows out; pull it overhead and the prism goes black. This position
+          lights the facet edges while leaving the faces dark.
+        */}
+        <Lightformer
+          intensity={1.6}
+          color="#dcebff"
+          position={[-5, 3, -6]}
+          scale={[7, 7, 1]}
+        />
+        {/* Grazing light picking out the extruded side so it reads as a solid */}
+        <Lightformer
+          intensity={0.9}
+          color="#b9d4ff"
+          position={[-2.5, 0.5, 3.5]}
+          scale={[3, 3, 1]}
+        />
+        {/* Warm counter-rim so the lower-right facets pick up amber */}
+        <Lightformer
+          intensity={1.1}
+          color="#ffc79a"
+          position={[6, -1, -3]}
+          scale={[6, 6, 1]}
+        />
+        {/* Cool fill from camera side keeps the body from going fully black */}
+        <Lightformer
+          intensity={0.45}
+          color="#5566aa"
+          position={[3, 2, 6]}
+          scale={[10, 10, 1]}
+        />
+        {/* Narrow strip lights read as crisp specular lines along the edges */}
+        <Lightformer
+          intensity={3}
+          color="#ffffff"
+          position={[0, 5, -2]}
+          scale={[8, 0.25, 1]}
+        />
+        <Lightformer
+          intensity={2.2}
+          color="#9fe8ff"
+          position={[-2, -4, 1]}
+          scale={[6, 0.2, 1]}
+        />
+        {/* Spectral glints — the coloured sparks along the ref's facet edges */}
+        <Lightformer
+          intensity={2.6}
+          color="#ff5ec4"
+          position={[2.5, -2, 2]}
+          scale={[3, 0.18, 1]}
+        />
+        <Lightformer
+          intensity={2.4}
+          color="#3fd8ff"
+          position={[-3, 1.5, 2.5]}
+          scale={[3, 0.18, 1]}
+        />
+        <Lightformer
+          intensity={2}
+          color="#ffa24d"
+          position={[1.5, -3.2, -1]}
+          scale={[2.5, 0.16, 1]}
+        />
+      </Environment>
+      <OrbitControls target={[0.9, 0.1, 0]} enableZoom={false} enablePan={false} />
 
       <Prism ref={prismRef} rotation={PRISM_ROTATION} />
 
-      <ContactShadows
-        position={[0, PRISM_BOTTOM_Y, 0]}
-        opacity={0.55}
-        blur={2}
-        resolution={512}
-        scale={10}
-      />
-
       {trace?.entryPoint && (
-        <VolumetricBeam
-          ref={entryBeamRef}
-          start={BEAM_ORIGIN}
-          direction={BEAM_DIRECTION}
-          length={entryLength}
-          color="#f0f4ff"
-          opacity={ENTRY_BEAM_OPACITY}
-          coreOpacity={ENTRY_CORE_OPACITY}
-        />
+        <>
+          <VolumetricBeam
+            ref={entryBeamRef}
+            start={BEAM_ORIGIN}
+            direction={BEAM_DIRECTION}
+            length={entryLength}
+            radius={ENTRY_BEAM_RADIUS}
+            color="#eef4ff"
+            opacity={ENTRY_BEAM_OPACITY}
+            coreOpacity={ENTRY_CORE_OPACITY}
+          />
+          <ContactFlare
+            ref={entryFlareRef}
+            position={trace.entryPoint}
+            size={0.45}
+            intensity={0.75}
+          />
+        </>
       )}
 
-      {streaks.map((streak) => (
-        <group key={streak.id}>
-          {DEBUG_SHOW_EXIT_AXES && (
-            <axesHelper args={[2]} position={streak.start.toArray()} />
-          )}
-          <BeamStreak
-            ref={(node) => {
-              if (node) streakRefs.current[streak.id] = node
-              else delete streakRefs.current[streak.id]
-            }}
-            start={streak.start}
-            direction={streak.direction}
-            length={DISPERSED_BEAM_LENGTH}
-            colorA={streak.colorA}
-            colorB={streak.colorB}
-            intensity={streak.intensity}
-            yOffset={streak.yOffset}
-            widthRatio={streak.widthRatio}
-            noiseSeed={streak.noiseSeed}
+      {ribbon && (
+        <>
+          {/* Hot spot where the ribbon leaves the glass — ties the two together */}
+          <ContactFlare
+            ref={exitFlareRef}
+            position={ribbon.start}
+            size={1.5}
+            color="#fff0e2"
+            intensity={0.42}
+            streak={0}
+            softness={2.4}
           />
-        </group>
-      ))}
+          <DispersionRibbon
+            ref={ribbonRef}
+            start={ribbon.start}
+            direction={ribbon.direction}
+            length={RIBBON_LENGTH}
+            width={RIBBON_WIDTH}
+            startWidthRatio={RIBBON_START_WIDTH_RATIO}
+            widenPower={RIBBON_WIDEN_POWER}
+            intensity={RIBBON_INTENSITY}
+            noiseSeed={2.4}
+          />
+        </>
+      )}
 
       <EffectComposer>
-        <DepthOfField focusDistance={0.02} focalLength={0.05} bokehScale={1.5} />
-        <Bloom luminanceThreshold={0.35} luminanceSmoothing={0.75} intensity={0.55} />
-        <ChromaticAberrationPass offsetPx={1.5} />
-        <FilmGrainPass opacity={0.025} />
+        <Bloom
+          luminanceThreshold={0.08}
+          luminanceSmoothing={0.9}
+          intensity={2.4}
+          mipmapBlur
+          radius={0.85}
+        />
+        <ChromaticAberrationPass offsetPx={1.2} />
+        <Vignette eskil={false} offset={0.28} darkness={0.85} />
+        <FilmGrainPass opacity={0.02} />
       </EffectComposer>
     </>
   )
