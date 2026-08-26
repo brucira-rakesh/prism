@@ -80,6 +80,9 @@ const VolumetricBeam = forwardRef(function VolumetricBeam(
     radius = 0.08,
     opacity = 0.45,
     coreOpacity = 0.5,
+    /** false = show through glass (in-prism segment) */
+    depthTest = true,
+    renderOrder = 0,
   },
   ref,
 ) {
@@ -145,7 +148,7 @@ const VolumetricBeam = forwardRef(function VolumetricBeam(
             geometry={planeGeometry}
             position={b.position}
             rotation={b.rotation}
-            renderOrder={b.renderOrder}
+            renderOrder={renderOrder + b.renderOrder}
             frustumCulled={false}
           >
             <beamSoftMaterial
@@ -156,6 +159,7 @@ const VolumetricBeam = forwardRef(function VolumetricBeam(
               uOpacity={opacity}
               transparent
               depthWrite={false}
+              depthTest={depthTest}
               blending={THREE.NormalBlending}
               side={THREE.DoubleSide}
               polygonOffset
@@ -169,7 +173,7 @@ const VolumetricBeam = forwardRef(function VolumetricBeam(
         <mesh
           geometry={coreGeometry}
           scale={[coreRadius, 1, coreRadius]}
-          renderOrder={10}
+          renderOrder={renderOrder + 10}
           frustumCulled={false}
         >
           <meshBasicMaterial
@@ -177,6 +181,7 @@ const VolumetricBeam = forwardRef(function VolumetricBeam(
             transparent
             opacity={coreOpacity}
             depthWrite={false}
+            depthTest={depthTest}
             blending={THREE.NormalBlending}
             side={THREE.DoubleSide}
           />

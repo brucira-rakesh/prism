@@ -1,4 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import {
   Environment,
   Lightformer,
@@ -6,9 +13,10 @@ import {
   PerspectiveCamera,
 } from '@react-three/drei'
 import { Bloom, EffectComposer, Vignette } from '@react-three/postprocessing'
-import gsap from 'gsap'
 import * as THREE from 'three'
 import Prism from './Prism'
+import TransmissionPrism from './TransmissionPrism'
+import HeroText from './HeroText'
 import VolumetricBeam from './VolumetricBeam'
 import DispersionRibbon from './DispersionRibbon'
 import ContactFlare from './ContactFlare'
@@ -17,19 +25,33 @@ import {
   FilmGrainPass,
 } from './effects/ShaderPasses'
 import { tracePrismDispersion } from '../physics/raytracer'
+import {
+  computeEntryBeamFromMesh,
+  logHeroBeamDiagnostics,
+  ENTRY_ANGLE_DEG,
+} from '../optics/entryBeam'
+import {
+  applyHeroFinalState,
+  attachHeroScrollTrigger,
+  createHeroTimeline,
+} from '../animation/timeline'
+import usePrefersReducedMotion from '../hooks/usePrefersReducedMotion'
 
 /**
- * Entry incidence from findWorkingEntryAngle() re-sweep on the equilateral
- * apex-up prism (slanted faces, beam in XY / rotation about Z, minMarginDeg=4):
- * chosenAngleDeg=7, worstMarginDeg≈4.21°.
- * Run `node scripts/find-entry-angle.mjs` to recompute.
+ * Toggle hero-text refraction (MeshTransmissionMaterial prism + 3D type).
+ * When false, the scene is identical to the pre-hero setup (original Prism).
+ * Does not touch raytracer / beam / GSAP logic.
  */
-const ENTRY_ANGLE_DEG = 7
-const ENTRY_ANGLE_RAD = THREE.MathUtils.degToRad(ENTRY_ANGLE_DEG)
+const ENABLE_HERO_REFRACTION = true
+
+/**
+ * Entry incidence: findWorkingEntryAngle() on the equilateral apex-up prism
+ * chose 7° (worstMargin≈4.21°). Uniform PRISM_SCALE does not change angles —
+ * only the world-space aim (via mesh.localToWorld). The older 28° figure was
+ * for the imported pyramid GLB, not this mesh.
+ * Run `node scripts/find-entry-angle.mjs` to recompute if geometry changes.
+ */
 const Z_AXIS = new THREE.Vector3(0, 0, 1)
-const Y_AXIS = new THREE.Vector3(0, 1, 0)
-/** Must match Prism.jsx mesh scale — aim is in world space. */
-const PRISM_SCALE = 1.1
 /**
  * Static yaw so the extruded side face reads in ¾ view (not animated).
  * Steep enough that the prism shows real depth rather than a flat triangle —
@@ -38,21 +60,6 @@ const PRISM_SCALE = 1.1
 const PRISM_YAW_DEG = 24
 const PRISM_YAW_RAD = THREE.MathUtils.degToRad(PRISM_YAW_DEG)
 const PRISM_ROTATION = [0, PRISM_YAW_RAD, 0]
-
-// Local XY incidence, then yaw with the prism so entry still hits the left slant
-const BEAM_DIRECTION = new THREE.Vector3(1, 0, 0)
-  .applyAxisAngle(Z_AXIS, ENTRY_ANGLE_RAD)
-  .applyAxisAngle(Y_AXIS, PRISM_YAW_RAD)
-  .normalize()
-
-/**
- * Aim at the lower-left slant near vertical center (left-edge midpoint ≈
- * (−0.35, 0) after center(); slight downward nudge), then yaw with the prism.
- */
-const ENTRY_AIM = new THREE.Vector3(-0.35, -0.04, 0)
-  .multiplyScalar(PRISM_SCALE)
-  .applyAxisAngle(Y_AXIS, PRISM_YAW_RAD)
-const BEAM_ORIGIN = ENTRY_AIM.clone().addScaledVector(BEAM_DIRECTION, -8)
 
 /**
  * Lift (° about world Z) applied to the traced mean exit direction so the
@@ -73,27 +80,33 @@ const ENTRY_BEAM_RADIUS = 0.028
 const ENTRY_BEAM_OPACITY = 0.5
 const ENTRY_CORE_OPACITY = 0.85
 
-/** DEBUG: set true to hold beams at full scale (bypasses the GSAP intro). */
-const DEBUG_BYPASS_GSAP = false
+/** In-glass segment (entryHit → mean exitHit) — dimmer/thinner than entry. */
+const INTERNAL_BEAM_RADIUS = 0.016
+const INTERNAL_BEAM_OPACITY = 0.28
+const INTERNAL_CORE_OPACITY = 0.45
+
+/** DEBUG: set true to hold beams at full scale (bypasses the scroll scrub). */
+const DEBUG_BYPASS_GSAP =
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).has('full')
 
 /**
  * Collapse the traced per-wavelength exits into the single ribbon the
- * reference shows: one origin at the mean exit point, one direction from the
- * mean exit vector lifted about world Z.
- *
- * The physics still decides where light leaves the glass and which way it
- * bends; the spectral spread itself is rendered as the ribbon's colour ramp
- * rather than as discrete beams.
+ * reference shows: one origin at the mean exit point, direction = mean exit
+ * vector with the creative lift applied instantly at the surface.
  */
 function buildRibbon(bands) {
   if (!bands?.length) return null
 
   const start = bands
-    .reduce((acc, band) => acc.add(band.exitPoint), new THREE.Vector3())
+    .reduce((acc, band) => acc.add(band.exitPoint.clone()), new THREE.Vector3())
     .multiplyScalar(1 / bands.length)
 
   const direction = bands
-    .reduce((acc, band) => acc.add(band.exitDirection), new THREE.Vector3())
+    .reduce(
+      (acc, band) => acc.add(band.exitDirection.clone()),
+      new THREE.Vector3(),
+    )
     .normalize()
     .applyAxisAngle(Z_AXIS, THREE.MathUtils.degToRad(RIBBON_LIFT_DEG))
     .normalize()
@@ -142,14 +155,25 @@ function GradientBackdrop() {
   )
 }
 
-export default function Scene() {
+export default function Scene({ enableHeroRefraction = ENABLE_HERO_REFRACTION }) {
   const prismRef = useRef(null)
   const entryBeamRef = useRef(null)
+  const internalBeamRef = useRef(null)
   const ribbonRef = useRef(null)
   const entryFlareRef = useRef(null)
   const exitFlareRef = useRef(null)
-  const introPlayedRef = useRef(false)
+  const heroTextRef = useRef(null)
+  const [heroTextReady, setHeroTextReady] = useState(false)
   const [trace, setTrace] = useState(null)
+  const [beam, setBeam] = useState(null)
+  const reducedMotion = usePrefersReducedMotion()
+
+  // HeroText sits behind Suspense (font); bump when the group mounts so the
+  // scroll timeline can bind opacity / y after the ref exists.
+  const setHeroTextRef = useCallback((node) => {
+    heroTextRef.current = node
+    setHeroTextReady(Boolean(node))
+  }, [])
 
   const cameraRefCallback = useMemo(
     () => (cam) => {
@@ -161,73 +185,92 @@ export default function Scene() {
   useLayoutEffect(() => {
     const mesh = prismRef.current
     if (!mesh) return
-    setTrace(tracePrismDispersion(mesh, BEAM_ORIGIN, BEAM_DIRECTION))
+
+    // Aim from live matrixWorld so scale/yaw stay in sync with the glass mesh.
+    const setup = computeEntryBeamFromMesh(mesh, { angleDeg: ENTRY_ANGLE_DEG })
+    const nextTrace = tracePrismDispersion(mesh, setup.origin, setup.direction)
+    const nextRibbon = buildRibbon(nextTrace?.bands)
+    const entryLength =
+      nextTrace?.entryPoint != null
+        ? setup.origin.distanceTo(nextTrace.entryPoint)
+        : 0
+
+    logHeroBeamDiagnostics(mesh, setup, nextTrace, nextRibbon, {
+      entryBeam: {
+        start: setup.origin,
+        direction: setup.direction,
+        length: entryLength,
+      },
+      ribbonLiftDeg: RIBBON_LIFT_DEG,
+    })
+
+    setBeam(setup)
+    setTrace(nextTrace)
   }, [])
 
   const entryLength = useMemo(() => {
-    if (!trace?.entryPoint) return 0
-    return BEAM_ORIGIN.distanceTo(trace.entryPoint)
-  }, [trace])
+    if (!trace?.entryPoint || !beam) return 0
+    return beam.origin.distanceTo(trace.entryPoint)
+  }, [trace, beam])
 
   const ribbon = useMemo(() => buildRibbon(trace?.bands), [trace])
 
+  /** Averaged white in-glass shaft: exact raytracer entryHit → mean exitHit. */
+  const internalBeam = useMemo(() => {
+    if (!trace?.entryPoint || !ribbon?.start) return null
+    const start = trace.entryPoint.clone()
+    const end = ribbon.start.clone()
+    const direction = end.clone().sub(start)
+    const length = direction.length()
+    if (length < 1e-4) return null
+    direction.multiplyScalar(1 / length)
+    return { start, direction, length }
+  }, [trace, ribbon])
+
   useEffect(() => {
-    if (introPlayedRef.current) return
-    if (!trace?.entryPoint || !ribbon) return
+    if (!trace?.entryPoint || !ribbon || !internalBeam) return
 
     const entry = entryBeamRef.current
+    const internal = internalBeamRef.current
     const ribbonNode = ribbonRef.current
     const entryFlare = entryFlareRef.current
     const exitFlare = exitFlareRef.current
+    const heroText = enableHeroRefraction ? heroTextRef.current : null
+    const heroTextMaterial = heroText?.userData?.material ?? null
 
-    if (DEBUG_BYPASS_GSAP) {
-      introPlayedRef.current = true
-      if (entry) entry.scale.y = 1
-      if (ribbonNode) ribbonNode.scale.y = 1
-      if (entryFlare) entryFlare.scale.setScalar(1)
-      if (exitFlare) exitFlare.scale.setScalar(1)
+    if (!entry || !internal || !ribbonNode || !entryFlare || !exitFlare) return
+    if (enableHeroRefraction && !heroText) return
+
+    const targets = {
+      entry,
+      internal,
+      ribbon: ribbonNode,
+      entryFlare,
+      exitFlare,
+      heroText,
+      heroTextMaterial,
+    }
+
+    // Reduced motion / debug: skip pin+scrub, show the finished hero.
+    if (reducedMotion || DEBUG_BYPASS_GSAP) {
+      applyHeroFinalState(targets)
       return
     }
 
-    if (!entry || !ribbonNode || !entryFlare || !exitFlare) return
-    introPlayedRef.current = true
-
-    // Play once: beam arrives → strikes the glass → ribbon unfurls → hold.
-    // Each flare lands with the light that causes it, never before.
-    const tl = gsap.timeline()
-
-    tl.set(entry.scale, { y: 0 })
-    tl.set(ribbonNode.scale, { y: 0 }, 0)
-    tl.set(entryFlare.scale, { x: 0, y: 0, z: 0 }, 0)
-    tl.set(exitFlare.scale, { x: 0, y: 0, z: 0 }, 0)
-
-    tl.to(entry.scale, { y: 1, duration: 1.0, ease: 'power2.out' })
-    tl.to(
-      entryFlare.scale,
-      { x: 1, y: 1, z: 1, duration: 0.45, ease: 'back.out(2)' },
-      '-=0.12',
-    )
-    tl.to(
-      ribbonNode.scale,
-      { y: 1, duration: 1.6, ease: 'power3.out' },
-      '-=0.25',
-    )
-    tl.to(
-      exitFlare.scale,
-      { x: 1, y: 1, z: 1, duration: 0.7, ease: 'power2.out' },
-      '<0.05',
-    )
+    const tl = createHeroTimeline(targets)
+    const st = attachHeroScrollTrigger(tl)
 
     return () => {
+      st.kill()
       tl.kill()
     }
-  }, [trace, ribbon])
+  }, [trace, ribbon, internalBeam, reducedMotion, enableHeroRefraction, heroTextReady])
 
   return (
     <>
       <color attach="background" args={['#000000']} />
       <GradientBackdrop />
-      {/* ¾ view — prism sits left of centre so the ribbon owns the right side */}
+      {/* Prism mesh centroid at world origin → true viewport center */}
       <PerspectiveCamera
         makeDefault
         position={[2.6, 1.1, 6.2]}
@@ -317,16 +360,29 @@ export default function Scene() {
           scale={[2.5, 0.16, 1]}
         />
       </Environment>
-      <OrbitControls target={[0.9, 0.1, 0]} enableZoom={false} enablePan={false} />
+      <OrbitControls target={[0, 0, 0]} enableZoom={false} enablePan={false} />
 
-      <Prism ref={prismRef} rotation={PRISM_ROTATION} />
+      {/*
+        Shared origin: prism centroid and HeroText anchors both reference (0,0,0).
+        Text sits on local −Z only so the glass midpoint falls between U and T.
+      */}
+      <group position={[0, 0, 0]}>
+        {enableHeroRefraction && (
+          <HeroText ref={setHeroTextRef}>FUTURE</HeroText>
+        )}
+        {enableHeroRefraction ? (
+          <TransmissionPrism ref={prismRef} rotation={PRISM_ROTATION} />
+        ) : (
+          <Prism ref={prismRef} rotation={PRISM_ROTATION} />
+        )}
+      </group>
 
-      {trace?.entryPoint && (
+      {trace?.entryPoint && beam && (
         <>
           <VolumetricBeam
             ref={entryBeamRef}
-            start={BEAM_ORIGIN}
-            direction={BEAM_DIRECTION}
+            start={beam.origin}
+            direction={beam.direction}
             length={entryLength}
             radius={ENTRY_BEAM_RADIUS}
             color="#eef4ff"
@@ -340,6 +396,21 @@ export default function Scene() {
             intensity={0.75}
           />
         </>
+      )}
+
+      {internalBeam && (
+        <VolumetricBeam
+          ref={internalBeamRef}
+          start={internalBeam.start}
+          direction={internalBeam.direction}
+          length={internalBeam.length}
+          radius={INTERNAL_BEAM_RADIUS}
+          color="#f2f6ff"
+          opacity={INTERNAL_BEAM_OPACITY}
+          coreOpacity={INTERNAL_CORE_OPACITY}
+          depthTest={false}
+          renderOrder={3}
+        />
       )}
 
       {ribbon && (

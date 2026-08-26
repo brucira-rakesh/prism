@@ -1,8 +1,9 @@
 import { forwardRef, useMemo } from 'react'
 import * as THREE from 'three'
+import { PRISM_DEPTH, PRISM_SCALE } from '../constants/prism'
 
 /** Extrusion along Z — close to side length so both end caps read as the same triangle. */
-const DEPTH = 1.1
+const DEPTH = PRISM_DEPTH
 
 /**
  * Triangular prism: true equilateral cross-section in XY (apex up, base down),
@@ -46,7 +47,7 @@ const Prism = forwardRef(function Prism(
       ref={ref}
       position={position}
       rotation={rotation}
-      scale={1.1}
+      scale={PRISM_SCALE}
       geometry={geometry}
     >
       {/*
@@ -63,7 +64,7 @@ const Prism = forwardRef(function Prism(
         roughness={0.16}
         metalness={0}
         ior={1.62}
-        thickness={1.1}
+        thickness={DEPTH}
         envMapIntensity={1.6}
         clearcoat={0.7}
         clearcoatRoughness={0.18}

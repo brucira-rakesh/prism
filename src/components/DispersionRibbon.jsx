@@ -161,12 +161,12 @@ const Y_AXIS = new THREE.Vector3(0, 1, 0)
 /**
  * One wide, soft, continuously-graded light ribbon — the reference look.
  *
- * The quad billboards around its own beam axis so it always presents its face
- * to the camera. That keeps it reading as a ribbon (never edge-on and
- * invisible) while orbiting, and is what lets a single quad stand in for a
- * volumetric shaft.
+ * Direction is the fully lifted exit vector applied instantly at exitHit
+ * (single kink at the surface, then a straight shaft — matches refraction
+ * as an instantaneous interface bend).
  *
- * Animate via ref.scale.y, same contract as VolumetricBeam.
+ * The quad billboards around its own beam axis so it always presents its face
+ * to the camera. Animate via ref.scale.y, same contract as VolumetricBeam.
  */
 const DispersionRibbon = forwardRef(function DispersionRibbon(
   {
