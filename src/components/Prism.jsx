@@ -1,32 +1,35 @@
-import { forwardRef, useMemo, useRef } from 'react'
-import { useFrame } from '@react-three/fiber'
+import { forwardRef, useMemo } from 'react'
 import * as THREE from 'three'
+import { PRISM_DEPTH, PRISM_SCALE } from '../constants/prism'
+
+/** Extrusion along Z — close to side length so both end caps read as the same triangle. */
+const DEPTH = PRISM_DEPTH
 
 /**
- * Cross-section triangle (XY), extruded along Z, then reoriented so:
- * - one flat face points toward -X (light entry)
- * - the opposite vertex points toward +X (light exit)
- * - extrusion axis becomes +Y (prism stands upright)
+ * Triangular prism: true equilateral cross-section in XY (apex up, base down),
+ * extruded along Z. Slanted sides are the beam entry/exit faces; ±Z caps face
+ * the camera when viewing along Z.
+ *
+ * Equilateral vertices (side = 1.4):
+ *   apex (0, 0.808), base (−0.7, −0.404) / (0.7, −0.404)
  */
 function createPrismGeometry() {
   const shape = new THREE.Shape()
-  shape.moveTo(-1, -0.6)
-  shape.lineTo(1, -0.6)
-  shape.lineTo(0, 0.8)
+  shape.moveTo(-0.7, -0.404)
+  shape.lineTo(0.7, -0.404)
+  shape.lineTo(0, 0.808)
   shape.closePath()
 
   const geometry = new THREE.ExtrudeGeometry(shape, {
-    depth: 2,
-    bevelEnabled: false,
+    depth: DEPTH,
+    bevelEnabled: true,
+    // Chunkier bevel: the edge facets are what catch the rim lights and give
+    // the prism its bright outline against a black backdrop.
+    bevelThickness: 0.055,
+    bevelSize: 0.055,
+    bevelSegments: 4,
   })
   geometry.center()
-
-  // Stand the prism up: extrusion (Z) → Y
-  geometry.rotateX(-Math.PI / 2)
-
-  // After rotateX, the base face normals point +Z and the tip toward -Z.
-  // Rotate around Y so the flat base faces -X and the tip faces +X.
-  geometry.rotateY(-Math.PI / 2)
 
   return geometry
 }
@@ -37,34 +40,39 @@ const Prism = forwardRef(function Prism(
   { position = [0, 0, 0], rotation = DEFAULT_ROTATION },
   ref,
 ) {
-  const meshRef = useRef(null)
   const geometry = useMemo(() => createPrismGeometry(), [])
-
-  useFrame((_, delta) => {
-    if (meshRef.current) {
-      meshRef.current.rotation.y += delta * 0.05
-    }
-  })
 
   return (
     <mesh
-      ref={(node) => {
-        meshRef.current = node
-        if (typeof ref === 'function') ref(node)
-        else if (ref) ref.current = node
-      }}
+      ref={ref}
       position={position}
       rotation={rotation}
+      scale={PRISM_SCALE}
       geometry={geometry}
     >
+      {/*
+        Smoky glass rather than clear: against a near-black background a fully
+        transmissive prism vanishes. Partial transmission + a dark base colour
+        keeps the body readable, while low roughness and strong clearcoat make
+        the facet edges catch light the way the reference does.
+      */}
       <meshPhysicalMaterial
-        color="white"
-        transmission={1}
-        roughness={0.05}
-        ior={1.5}
-        thickness={1}
-        envMapIntensity={1.2}
-        clearcoat={0.3}
+        color="#080a10"
+        transmission={0.62}
+        transparent
+        opacity={1}
+        roughness={0.16}
+        metalness={0}
+        ior={1.62}
+        thickness={DEPTH}
+        envMapIntensity={1.6}
+        clearcoat={0.7}
+        clearcoatRoughness={0.18}
+        reflectivity={0.55}
+        specularIntensity={1}
+        iridescence={0.55}
+        iridescenceIOR={1.9}
+        iridescenceThicknessRange={[120, 780]}
       />
     </mesh>
   )

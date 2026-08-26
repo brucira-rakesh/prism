@@ -4,9 +4,6 @@ import { cauchyIndex, refract, VIBGYOR_WAVELENGTHS } from './dispersion.js'
 const SELF_HIT_EPSILON = 0.01
 const MIN_EXIT_HIT_DISTANCE = 0.005
 
-const DEBUG_BANDS = new Set(['violet', 'green', 'red'])
-const isDev = typeof import.meta !== 'undefined' && import.meta.env?.DEV
-
 /**
  * Transform a face normal from mesh-local to world space.
  * @param {THREE.Vector3} localNormal
@@ -72,25 +69,12 @@ function tracePrismDispersionInternal(
     const entryNormal = toWorldNormal(entryHit.face.normal, prismMesh)
     const entryFaceIndex = entryHit.faceIndex
 
-    if (!quiet) {
-      console.log(
-        `[raytracer:debug] entry faceIndex=${entryFaceIndex} point=${entryPoint
-          .toArray()
-          .map((v) => v.toFixed(4))
-          .join(',')} normal=${entryNormal
-          .toArray()
-          .map((v) => v.toFixed(4))
-          .join(',')} epsilon=${SELF_HIT_EPSILON}`,
-      )
-    }
-
     const bands = []
     const diagnostics = []
 
     for (const band of VIBGYOR_WAVELENGTHS) {
-      const { name, hex, displayHex, wavelengthNm } = band
+      const { name, hex, wavelengthNm } = band
       const n2 = cauchyIndex(wavelengthNm)
-      const debug = !quiet && DEBUG_BANDS.has(name)
 
       const refractedDir = refract(direction, entryNormal, 1.0, n2)
       if (!refractedDir) {
@@ -117,19 +101,6 @@ function tracePrismDispersionInternal(
       raycaster.set(innerOrigin, refractedDir)
       const rawExitHits = raycaster.intersectObject(prismMesh, false)
       const exitHits = rawExitHits.filter((hit) => hit.distance >= MIN_EXIT_HIT_DISTANCE)
-
-      if (debug) {
-        const rawSummary = rawExitHits
-          .slice(0, 4)
-          .map(
-            (h) =>
-              `face=${h.faceIndex} dist=${h.distance.toFixed(4)} sameAsEntry=${h.faceIndex === entryFaceIndex}`,
-          )
-          .join(' | ')
-        console.log(
-          `[raytracer:debug] ${name} rawExitHits(${rawExitHits.length}): ${rawSummary || '(none)'}`,
-        )
-      }
 
       if (exitHits.length === 0) {
         diagnostics.push({
@@ -161,15 +132,6 @@ function tracePrismDispersionInternal(
       const criticalDeg = (Math.asin(Math.min(1, 1 / n2)) * 180) / Math.PI
       // Positive margin = safely below critical (transmitting)
       const marginDeg = criticalDeg - angleDeg
-
-      if (debug) {
-        console.log(
-          `[raytracer:debug] ${name} faces entry=${entryFaceIndex} exit=${exitHit.faceIndex} match=${entryFaceIndex === exitHit.faceIndex} dist=${entryPoint.distanceTo(exitPoint).toFixed(4)}`,
-        )
-        console.log(
-          `[raytracer:debug] ${name} angles angleDeg=${angleDeg.toFixed(2)} criticalDeg=${criticalDeg.toFixed(2)} marginDeg=${marginDeg.toFixed(2)} (critical-angle)`,
-        )
-      }
 
       const exitRefractedDir = refract(refractedDir, exitNormal, n2, 1.0)
       if (!exitRefractedDir) {
@@ -205,23 +167,10 @@ function tracePrismDispersionInternal(
       bands.push({
         name,
         hex,
-        displayHex,
         wavelengthNm,
         exitPoint,
         exitDirection: exitRefractedDir,
       })
-    }
-
-    if (!quiet && isDev) {
-      console.table(
-        bands.map((r) => ({
-          name: r.name,
-          wavelengthNm: r.wavelengthNm,
-          x: +r.exitDirection.x.toFixed(3),
-          y: +r.exitDirection.y.toFixed(3),
-          z: +r.exitDirection.z.toFixed(3),
-        })),
-      )
     }
 
     return { entryPoint, entryNormal, bands, diagnostics }
@@ -245,8 +194,9 @@ export function tracePrismDispersion(prismMesh, incomingOrigin, incomingDirectio
  * DEV utility (not on the render path): sweep entry incidence angles to find a
  * direction where all 7 bands transmit with comfortable margin below TIR.
  *
- * Angle is the rotation of +X around Y (incidence on the -X entry face for small angles).
- * Pass minDeg/maxDeg as a signed range (e.g. -45..-5 or 5..45) to pick a side of the plane.
+ * Angle is the rotation of +X around Z (incidence on the left slant face for
+ * the upright XY-triangle prism extruded along Z).
+ * Pass minDeg/maxDeg as a signed range (e.g. -45..-5 or 5..45) to pick a side.
  *
  * @param {THREE.Mesh} prismMesh
  * @param {{
@@ -269,13 +219,13 @@ export function findWorkingEntryAngle(prismMesh, options = {}) {
     minMarginDeg = 4,
   } = options
 
-  const yAxis = new THREE.Vector3(0, 1, 0)
+  const zAxis = new THREE.Vector3(0, 0, 1)
   const rows = []
   const step = Math.sign(maxDeg - minDeg) * Math.abs(stepDeg) || stepDeg
 
   for (let deg = minDeg; step > 0 ? deg <= maxDeg : deg >= maxDeg; deg += step) {
     const angleRad = THREE.MathUtils.degToRad(deg)
-    const direction = new THREE.Vector3(1, 0, 0).applyAxisAngle(yAxis, angleRad).normalize()
+    const direction = new THREE.Vector3(1, 0, 0).applyAxisAngle(zAxis, angleRad).normalize()
     const start = new THREE.Vector3(0, 0, 0).addScaledVector(direction, -8)
 
     const { bands, diagnostics } = tracePrismDispersionInternal(
